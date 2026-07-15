@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
-import 'dart:typed_data';
 
 import 'package:ble_peripheral/ble_peripheral.dart' as bp;
 import 'package:flutter/foundation.dart';
@@ -252,7 +251,9 @@ class BleChatService extends ChangeNotifier {
       // Filtered scan for better reliability on Android.
       // The OS handles UUID matching even when advertisement packets are fragmented.
       await UniversalBle.startScan(
-        withServices: [payload.serviceUuid],
+        scanFilter: ScanFilter(
+          withServices: [payload.serviceUuid],
+        ),
       );
 
       // Safety timeout: stop scanning and show error if nothing found after 40s

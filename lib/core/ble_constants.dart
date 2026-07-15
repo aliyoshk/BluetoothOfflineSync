@@ -21,19 +21,19 @@ class BleConstants {
   static const String messageCharUuid = 'b6f4a901-9a1e-4a3f-8e2a-6f1c2d4e5a10';
   static const String replyCharUuid = 'b6f4a902-9a1e-4a3f-8e2a-6f1c2d4e5a10';
 
-  /// Prefix used in the BLE advertised local name, e.g. "PXC-482913".
-  /// Kept short because advertised local names are size-limited on both
-  /// platforms.
-  static const String localNamePrefix = 'PXC-';
+  /// Prefix used in the BLE advertised local name, e.g. "P123456".
+  /// Kept to 1 char to ensure the name + 128-bit UUID fit within the
+  /// 31-byte limit of a standard BLE advertisement packet.
+  static const String localNamePrefix = 'P';
 
   static String buildLocalName(String pairingCode) =>
       '$localNamePrefix$pairingCode';
 
   static bool nameMatchesCode(String? localName, String pairingCode) {
     if (localName == null) return false;
-    // Use case-insensitive contains for better reliability across different Android versions
-    final expected = buildLocalName(pairingCode).toLowerCase();
-    return localName.toLowerCase().contains(expected);
+    // Case-insensitive match for the pairing code within the name.
+    // This is more robust than looking for the full prefix+code.
+    return localName.toLowerCase().contains(pairingCode.toLowerCase());
   }
 }
 

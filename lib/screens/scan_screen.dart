@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
@@ -102,6 +104,22 @@ class _ScanScreenState extends State<ScanScreen> with WidgetsBindingObserver {
     );
 
     if (confirm == true) {
+      // Check location services again right before joining if on Android
+      if (Platform.isAndroid && !await ChatPermissions.isLocationServiceEnabled()) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Please enable Location Services (GPS) to find nearby devices.'),
+              duration: Duration(seconds: 5),
+            ),
+          );
+          setState(() {
+            _handledScan = false;
+          });
+          _cameraController.start();
+          return;
+        }
+      }
       await _service.startJoining(payload);
     } else {
       setState(() {

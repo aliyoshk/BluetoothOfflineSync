@@ -1,5 +1,5 @@
 import 'dart:io';
-import 'package:flutter/foundation.dart';
+import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:device_info_plus/device_info_plus.dart';
 
@@ -40,6 +40,11 @@ class ChatPermissions {
       permissions.add(Permission.bluetooth);
     }
     return _request(permissions);
+  }
+
+  static Future<bool> isLocationServiceEnabled() async {
+    if (!Platform.isAndroid) return true;
+    return await Permission.location.serviceStatus.isEnabled;
   }
 
   static Future<bool> _request(List<Permission> permissions) async {

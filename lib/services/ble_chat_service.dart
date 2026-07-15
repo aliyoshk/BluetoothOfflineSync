@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:ble_peripheral/ble_peripheral.dart' as bp;
@@ -8,6 +9,7 @@ import 'package:universal_ble/universal_ble.dart';
 
 import '../core/ble_constants.dart';
 import '../core/chat_models.dart';
+import 'permissions.dart';
 
 /// Single service that drives BOTH sides of the pairing:
 /// - [startHosting]: advertise + run a tiny GATT server (peripheral role)
@@ -42,9 +44,17 @@ class BleChatService extends ChangeNotifier {
   StreamSubscription? _scanSub;
   StreamSubscription? _connectionSub;
   Timer? _scanTimeoutTimer;
+  Timer? _advertisingConfirmTimer;
   int _scanAttempts = 0;
   static const int _maxScanAttempts = 3;
   static const Duration _perScanDuration = Duration(seconds: 20);
+
+  // How long we give the OS to confirm advertising actually started before
+  // we treat it as a silent failure. See _startHostAdvertising for why this
+  // matters — startAdvertising() resolving is NOT the same as the radio
+  // actually being on air.
+  static const Duration _advertisingConfirmTimeout = Duration(seconds: 5);
+  bool _advertisingConfirmed = false;
 
   void _setStatus(PairingStatus s) {
     _status = s;
@@ -70,10 +80,18 @@ class BleChatService extends ChangeNotifier {
   Future<String> startHosting() async {
     _role = ChatRole.host;
     errorMessage = null;
+    _advertisingConfirmed = false;
     _pairingCode = _generatePairingCode();
     _setStatus(PairingStatus.waitingForPeer);
 
     try {
+      // Check if location services are enabled on Android (often required for BLE)
+      if (Platform.isAndroid && !await ChatPermissions.isLocationServiceEnabled()) {
+        errorMessage = 'Location Services (GPS) must be enabled for Bluetooth advertising to work reliably on some Android devices.';
+        _setStatus(PairingStatus.error);
+        return '';
+      }
+
       // Defensive cleanup — stop any previous advertising session that wasn't
       // torn down cleanly (e.g. app was killed mid-session).
       try {
@@ -85,7 +103,7 @@ class BleChatService extends ChangeNotifier {
       if (state != AvailabilityState.poweredOn) {
         // This triggers the native system dialog on Android
         await UniversalBle.enableBluetooth();
-        
+
         // Wait for the state to become poweredOn (up to 10 seconds)
         bool isReady = false;
         for (int i = 0; i < 20; i++) {
@@ -96,7 +114,7 @@ class BleChatService extends ChangeNotifier {
             break;
           }
         }
-        
+
         if (!isReady) {
           errorMessage = 'Bluetooth is required to start hosting. Please enable it.';
           _setStatus(PairingStatus.error);
@@ -106,30 +124,55 @@ class BleChatService extends ChangeNotifier {
 
       await bp.BlePeripheral.initialize();
 
+      // --- FIX: listen for the advertising status callback -----------------
+      // `startAdvertising()` resolving successfully only means the *request*
+      // was handed to the OS — it does NOT mean the radio is actually
+      // broadcasting. Some Android BLE stacks silently drop or truncate the
+      // advertisement (e.g. if the packet is too close to the 31-byte legacy
+      // limit, or the chipset/firmware rejects it) with no Dart-visible
+      // exception. This callback is the only reliable signal of real success
+      // or failure, so we surface it directly as a user-facing error instead
+      // of letting the guest spin for 60s and report a misleading
+      // "couldn't find host" message.
+      bp.BlePeripheral.setAdvertisingStatusUpdateCallback(
+              (bool advertising, String? error) {
+            debugPrint('ADVERTISING STATUS: advertising=$advertising error=$error');
+            _advertisingConfirmTimer?.cancel();
+            if (advertising) {
+              _advertisingConfirmed = true;
+            } else {
+              _advertisingConfirmed = false;
+              errorMessage = error != null
+                  ? 'Failed to start advertising: $error'
+                  : 'This device could not start Bluetooth advertising. It may not support peripheral/BLE-host mode.';
+              _setStatus(PairingStatus.error);
+            }
+          });
+
       // Wire up write callback: fires whenever a connected central writes to
       // the MESSAGE characteristic.
       bp.BlePeripheral.setWriteRequestCallback(
-          (String deviceId, String characteristicId, int offset, Uint8List? value) {
-        if (characteristicId.toLowerCase() ==
+              (String deviceId, String characteristicId, int offset, Uint8List? value) {
+            if (characteristicId.toLowerCase() ==
                 BleConstants.messageCharUuid.toLowerCase() &&
-            value != null) {
-          _peerDeviceId = deviceId;
-          final text = utf8.decode(value);
-          _addMessage(ChatMessage(text: text, fromMe: false));
-          if (_status != PairingStatus.connected) {
-            _setStatus(PairingStatus.connected);
-          }
-        }
-        return bp.WriteRequestResult(value: value);
-      });
+                value != null) {
+              _peerDeviceId = deviceId;
+              final text = utf8.decode(value);
+              _addMessage(ChatMessage(text: text, fromMe: false));
+              if (_status != PairingStatus.connected) {
+                _setStatus(PairingStatus.connected);
+              }
+            }
+            return bp.WriteRequestResult(value: value);
+          });
 
       // Wire up connection state callback (Android) to detect disconnects.
       bp.BlePeripheral.setConnectionStateChangeCallback(
-          (String deviceId, bool connected) {
-        if (!connected && _status == PairingStatus.connected) {
-          _setStatus(PairingStatus.ended);
-        }
-      });
+              (String deviceId, bool connected) {
+            if (!connected && _status == PairingStatus.connected) {
+              _setStatus(PairingStatus.ended);
+            }
+          });
 
       await bp.BlePeripheral.addService(
         bp.BleService(
@@ -163,10 +206,32 @@ class BleChatService extends ChangeNotifier {
         ),
       );
 
+      // --- FIX: advertise WITHOUT the local name ----------------------------
+      // The old packet was: Flags (3B) + Complete 128-bit Service UUID (18B)
+      // + Complete Local Name "PXxxxxxx" (10B) = 31B, exactly at the legacy
+      // advertising limit with zero margin. Several Android BLE stacks
+      // (notably some Samsung/Xiaomi firmwares) will silently truncate or
+      // reject a packet that tight instead of throwing an error, meaning the
+      // service UUID — the thing the guest's ScanFilter actually matches on
+      // — might never go out over the air.
+      //
+      // We don't need the local name for matching: the guest already learns
+      // the pairing code from the QR payload, and the service UUID alone is
+      // enough to find the host via ScanFilter. Dropping it frees ~10 bytes
+      // and removes this failure mode entirely.
       await bp.BlePeripheral.startAdvertising(
         services: [BleConstants.serviceUuid],
-        localName: BleConstants.buildLocalName(_pairingCode!),
       );
+
+      // Give the OS a few seconds to confirm; if we hear nothing at all
+      // (some platforms only fire the callback on failure), assume success
+      // rather than blocking the host UI indefinitely.
+      _advertisingConfirmTimer = Timer(_advertisingConfirmTimeout, () {
+        if (!_advertisingConfirmed && _status == PairingStatus.waitingForPeer) {
+          debugPrint(
+              'No advertising-status callback received within timeout; proceeding optimistically.');
+        }
+      });
     } catch (e) {
       errorMessage = 'Failed to start hosting: $e';
       _setStatus(PairingStatus.error);
@@ -229,6 +294,13 @@ class BleChatService extends ChangeNotifier {
         }
       }
 
+      // Check if location services are enabled on Android
+      if (Platform.isAndroid && !await ChatPermissions.isLocationServiceEnabled()) {
+        errorMessage = 'Location Services (GPS) must be enabled for Bluetooth scanning to work on this device.';
+        _setStatus(PairingStatus.error);
+        return;
+      }
+
       // Small delay to ensure hardware is ready
       await Future.delayed(const Duration(milliseconds: 500));
 
@@ -253,7 +325,11 @@ class BleChatService extends ChangeNotifier {
   ///     when the UUID is explicitly passed.
   ///
   /// We also keep the name-based fallback for devices that advertise the UUID
-  /// only in the scan-response (e.g. some older Android peripherals).
+  /// only in the scan-response (e.g. some older Android peripherals). Note
+  /// that since the host no longer advertises a local name (see
+  /// startHosting), this fallback will rarely trigger in practice — matching
+  /// is effectively service-UUID-only now, which is fine since the UUID is
+  /// unique to this app.
   ///
   /// If no match is found within [_perScanDuration], the scan is restarted
   /// automatically up to [_maxScanAttempts] times before giving up.
@@ -287,7 +363,7 @@ class BleChatService extends ChangeNotifier {
 
       // Primary match: service UUID (reliable when ScanFilter is active)
       final hasMatchingService =
-          device.services.any((s) => clean(s) == targetService);
+      device.services.any((s) => clean(s) == targetService);
 
       // Fallback match: advertised local name (e.g. "PXC-482913")
       final hasMatchingName =
@@ -339,7 +415,7 @@ class BleChatService extends ChangeNotifier {
           UniversalBle.stopScan();
         } catch (_) {}
         errorMessage =
-            'Could not find the host device nearby. Ensure the host is still showing the QR code and Bluetooth is on.';
+        'Could not find the host device nearby. Ensure the host is still showing the QR code and Bluetooth is on.';
         _setStatus(PairingStatus.error);
       }
     });
@@ -419,6 +495,8 @@ class BleChatService extends ChangeNotifier {
   Future<void> endChat() async {
     _scanTimeoutTimer?.cancel();
     _scanTimeoutTimer = null;
+    _advertisingConfirmTimer?.cancel();
+    _advertisingConfirmTimer = null;
     try {
       if (_role == ChatRole.host) {
         await bp.BlePeripheral.stopAdvertising();
@@ -439,6 +517,7 @@ class BleChatService extends ChangeNotifier {
   @override
   void dispose() {
     _scanTimeoutTimer?.cancel();
+    _advertisingConfirmTimer?.cancel();
     _scanSub?.cancel();
     _connectionSub?.cancel();
     _statusController.close();

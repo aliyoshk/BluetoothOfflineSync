@@ -42,6 +42,9 @@ class BleChatService extends ChangeNotifier {
   StreamSubscription? _scanSub;
   StreamSubscription? _connectionSub;
   Timer? _scanTimeoutTimer;
+  int _scanAttempts = 0;
+  static const int _maxScanAttempts = 3;
+  static const Duration _perScanDuration = Duration(seconds: 20);
 
   void _setStatus(PairingStatus s) {
     _status = s;
@@ -71,6 +74,13 @@ class BleChatService extends ChangeNotifier {
     _setStatus(PairingStatus.waitingForPeer);
 
     try {
+      // Defensive cleanup — stop any previous advertising session that wasn't
+      // torn down cleanly (e.g. app was killed mid-session).
+      try {
+        await bp.BlePeripheral.stopAdvertising();
+        await bp.BlePeripheral.clearServices();
+      } catch (_) {}
+
       AvailabilityState state = await UniversalBle.getBluetoothAvailabilityState();
       if (state != AvailabilityState.poweredOn) {
         // This triggers the native system dialog on Android
@@ -188,6 +198,7 @@ class BleChatService extends ChangeNotifier {
     _role = ChatRole.guest;
     _pairingCode = payload.pairingCode;
     errorMessage = null;
+    _scanAttempts = 0;
     _setStatus(PairingStatus.waitingForPeer);
 
     try {
@@ -221,54 +232,117 @@ class BleChatService extends ChangeNotifier {
       // Small delay to ensure hardware is ready
       await Future.delayed(const Duration(milliseconds: 500));
 
-      UniversalBle.onScanResult = (BleDevice device) async {
-        debugPrint('--- BLE Scan Result ---');
-        debugPrint('Device: ${device.name ?? "Unknown"} (${device.deviceId})');
-        debugPrint('Services: ${device.services}');
-        
-        if (_status != PairingStatus.waitingForPeer) {
-          debugPrint('Ignored: Status is not waitingForPeer (current: $_status)');
-          return;
-        }
-
-        final name = device.name;
-        // Search for our specific service UUID or name prefix
-        final hasMatchingService = device.services.any(
-          (s) => s.toLowerCase() == payload.serviceUuid.toLowerCase(),
-        );
-        final hasMatchingName = name != null && 
-            BleConstants.nameMatchesCode(name, payload.pairingCode);
-
-        debugPrint('Match check: Service=$hasMatchingService, Name=$hasMatchingName');
-
-        if (hasMatchingName || hasMatchingService) {
-          debugPrint('Match confirmed! Connecting to ${device.deviceId}');
-          _scanTimeoutTimer?.cancel();
-          await _connectTo(device.deviceId);
-        }
-      };
-
-      // Filtered scan for better reliability on Android.
-      // The OS handles UUID matching even when advertisement packets are fragmented.
-      await UniversalBle.startScan(
-        scanFilter: ScanFilter(
-          withServices: [payload.serviceUuid],
-        ),
-      );
-
-      // Safety timeout: stop scanning and show error if nothing found after 40s
-      _scanTimeoutTimer?.cancel();
-      _scanTimeoutTimer = Timer(const Duration(seconds: 40), () {
-        if (_status == PairingStatus.waitingForPeer) {
-          UniversalBle.stopScan();
-          errorMessage = 'Could not find the host device nearby. Ensure the host is still showing the QR code and Bluetooth is on.';
-          _setStatus(PairingStatus.error);
-        }
-      });
+      await _startBleScan(payload);
     } catch (e) {
       errorMessage = 'Failed to start scanning: $e';
       _setStatus(PairingStatus.error);
     }
+  }
+
+  /// Starts a BLE scan for the host device identified by [payload].
+  ///
+  /// Uses a service-UUID filter so that the underlying BLE stack (both Android
+  /// BluetoothLeScanner and iOS CoreBluetooth) returns only devices that are
+  /// actively advertising our custom service UUID.  This is far more reliable
+  /// than scanning without a filter and trying to match on name/services after
+  /// the fact, because:
+  ///   • Android often returns empty `services` and null `name` in unfiltered
+  ///     scan results (the data lives in the scan-response packet which many
+  ///     phones omit without an explicit filter).
+  ///   • iOS CoreBluetooth's `scanForPeripherals(withServices:)` works best
+  ///     when the UUID is explicitly passed.
+  ///
+  /// We also keep the name-based fallback for devices that advertise the UUID
+  /// only in the scan-response (e.g. some older Android peripherals).
+  ///
+  /// If no match is found within [_perScanDuration], the scan is restarted
+  /// automatically up to [_maxScanAttempts] times before giving up.
+  Future<void> _startBleScan(PairingPayload payload) async {
+    // Stop any ongoing scan before (re)starting.
+    try {
+      await UniversalBle.stopScan();
+    } catch (_) {}
+    await Future.delayed(const Duration(milliseconds: 300));
+
+    if (_status != PairingStatus.waitingForPeer) return;
+
+    debugPrint('BLE scan attempt ${_scanAttempts + 1} of $_maxScanAttempts...');
+
+    // Guard flag: prevents duplicate _connectTo calls if two scan results
+    // arrive in the same event loop turn before the status is updated.
+    bool connecting = false;
+
+    UniversalBle.onScanResult = (BleDevice device) async {
+      final name = device.name;
+      final deviceId = device.deviceId;
+
+      debugPrint(
+          'BLE Scan Result: ID=$deviceId, Name=${name ?? "Unknown"}, Services=${device.services}');
+
+      if (_status != PairingStatus.waitingForPeer || connecting) return;
+
+      // Clean UUIDs for robust comparison (remove dashes and lowercase)
+      String clean(String uuid) => uuid.replaceAll('-', '').toLowerCase();
+      final targetService = clean(payload.serviceUuid);
+
+      // Primary match: service UUID (reliable when ScanFilter is active)
+      final hasMatchingService =
+          device.services.any((s) => clean(s) == targetService);
+
+      // Fallback match: advertised local name (e.g. "PXC-482913")
+      final hasMatchingName =
+          name != null && BleConstants.nameMatchesCode(name, payload.pairingCode);
+
+      if (hasMatchingName || hasMatchingService) {
+        connecting = true;
+        debugPrint('>>> MATCH FOUND! Connecting to $deviceId (Name: $name)');
+        _scanTimeoutTimer?.cancel();
+
+        // Stop scanning before connecting to free up the BLE radio.
+        try {
+          await UniversalBle.stopScan();
+        } catch (e) {
+          debugPrint('Error stopping scan: $e');
+        }
+
+        await _connectTo(deviceId);
+      }
+    };
+
+    // Use a service-UUID scan filter.  This is the key fix: on Android the
+    // BluetoothLeScanner only populates ScanResult.getServiceUuids() when a
+    // matching filter is active; without it, device.services is always empty
+    // and device.name is often null.
+    await UniversalBle.startScan(
+      scanFilter: ScanFilter(withServices: [BleConstants.serviceUuid]),
+    );
+
+    // Per-attempt timeout.  If no match is found, restart the scan or give up.
+    _scanTimeoutTimer?.cancel();
+    _scanTimeoutTimer = Timer(_perScanDuration, () async {
+      if (_status != PairingStatus.waitingForPeer) return;
+
+      _scanAttempts++;
+      if (_scanAttempts < _maxScanAttempts) {
+        debugPrint(
+            'Scan attempt $_scanAttempts timed out. Restarting scan...');
+        // Brief pause then retry — some Android radios need a moment to reset.
+        try {
+          await UniversalBle.stopScan();
+        } catch (_) {}
+        await Future.delayed(const Duration(milliseconds: 1000));
+        if (_status == PairingStatus.waitingForPeer) {
+          await _startBleScan(payload);
+        }
+      } else {
+        try {
+          UniversalBle.stopScan();
+        } catch (_) {}
+        errorMessage =
+            'Could not find the host device nearby. Ensure the host is still showing the QR code and Bluetooth is on.';
+        _setStatus(PairingStatus.error);
+      }
+    });
   }
 
   Future<void> _connectTo(String deviceId) async {

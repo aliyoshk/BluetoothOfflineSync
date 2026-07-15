@@ -1,0 +1,19 @@
+// Override plugin resolution to use Maven Central as fallback
+settingsEvaluated { settings ->
+    settings.pluginManagement {
+        repositories {
+            gradlePluginPortal()
+            google()
+            mavenCentral()
+            maven {
+                url 'https://repo.maven.apache.org/maven2'
+                name 'Maven Central'
+            }
+            maven {
+                url 'https://dl.google.com/dl/android/maven2/'
+                name 'Google Maven'
+            }
+        }
+    }
+}
+

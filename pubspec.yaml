@@ -1,0 +1,42 @@
+name: proximity_chat_ble
+description: >
+  Sample: QR-initiated, close-proximity BLE chat. Scan a QR code to pair two
+  phones over Bluetooth Low Energy, exchange a quick message, then disconnect.
+publish_to: 'none'
+version: 0.1.0
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+  flutter: ">=3.19.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # BLE central (scan/connect/write/notify) AND peripheral (advertise/GATT
+  # server) in one unified API across Android + iOS.
+  universal_ble: ^0.21.1
+
+  # QR generation for the "host" side.
+  qr_flutter: ^4.1.0
+
+  # QR / camera scanning for the "join" side. CameraX on Android,
+  # AVFoundation/Vision on iOS.
+  mobile_scanner: ^7.1.4
+
+  # Runtime permission prompts (Bluetooth + Camera).
+  permission_handler: ^11.3.1
+
+  # For detecting Android SDK version
+  device_info_plus: ^10.1.0
+
+  cupertino_icons: ^1.0.8
+  ble_peripheral: ^2.4.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true
